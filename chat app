@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""
+Advanced local chat application (single-file) for Python 3.10
+Features:
+ - User signup/login with salted PBKDF2 password hashing
+ - Multiple chat rooms (create / switch)
+ - Multimedia attachments (images displayed inline if Pillow available; videos open in default app)
+ - Message history stored in SQLite
+ - In-app notifications and window flash
+ - Emoji picker
+ - Encryption-at-rest using cryptography.Fernet if available (optional)
+ - Shared DB polling to allow multiple instances to see messages
+Notes:
+ - Optional libs: cryptography, Pillow
+ - This is a local/shared-DB chat (no network server); it's suitable for demos/multi-instance on same machine/shared FS
+"""
+
+import os
+import sys
+import sqlite3
+import threading
+import time
+import datetime
+import hashlib
+import binascii
+import secrets
+import shutil
+import tempfile
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from tkinter.scrolledtext import ScrolledText
+import webbrowser
+import platform
+import pathlib
+
+# Optional imports
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    from cryptography.hazmat.primitives import hashes
+    import base64
+
+    CRYPTO_AVAILABLE = True
+except Exception:
+    CRYPTO_AVAILABLE = False
+
+try:
+    from PIL import Image, ImageTk
+    PIL_AVAILABLE = True
+except Exception:
+    PIL_AVAILABLE = False
+
+APP_DIR = os.path.join(os.path.expanduser("~"), ".local_chat_app")
+DB_PATH = os.path.join(APP_DIR, "chat.db")
+STORAGE_DIR = os.path.join(APP_DIR, "storage")
+MASTER_KEY_FILE = os.path.join(APP_DIR, "master.key")  # stores the encrypted app master key if encryption enabled
+
+POLL_INTERVAL = 1500  # ms to poll DB for new messages
+
+# ---------------------------
+# Utilities: DB & crypto
+# ---------------------------
+
+def ensure_dirs():
+    os.makedirs(APP_DIR, exist_ok=True)
+    os.makedirs(STORAGE_DIR, exist_ok=True)
+
+
+def get_db_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db(conn):
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS users (
+                 id INTEGER PRIMARY KEY,
+                 username TEXT UNIQUE NOT NULL,
+                 pass_hash TEXT NOT NULL,
+                 salt TEXT NOT NULL
+               )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rooms (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT UNIQUE NOT NULL
+               )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS messages (
+                 id INTEGER PRIMARY KEY,
+                 room_id INTEGER NOT NULL,
+                 user_id INTEGER NOT NULL,
+                 timestamp TEXT NOT NULL,
+                 content BLOB,
+                 attachment TEXT,
+                 FOREIGN KEY(room_id) REFERENCES rooms(id),
+                 FOREIGN KEY(user_id) REFERENCES users(id)
+               )""")
+    # create a default room
+    c.execute("INSERT OR IGNORE INTO rooms (id, name) VALUES (1, 'general')")
+    conn.commit()
+
+
+def hash_password(password: str, salt: bytes = None):
+    """Return (salt, hash) where salt is bytes and hash is hex string."""
+    if salt is None:
+        salt = secrets.token_bytes(16)
+    # PBKDF2 with SHA256
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return salt, binascii.hexlify(dk).decode()
+
+
+def verify_password(password: str, salt: bytes, stored_hash_hex: str):
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return binascii.hexlify(dk).decode() == stored_hash_hex
+
+
+# ---------------------------
+# Simple app-level encryption (optional)
+# ---------------------------
+
+class EncryptionManager:
+    """
+    Manages an application master key for encrypting messages at rest.
+    If cryptography is available, uses Fernet symmetric encryption.
+    The master key is stored in a file (MASTER_KEY_FILE) encrypted with a passphrase-derived key.
+    """
+
+    def __init__(self):
+        self.enabled = False
+        self.fernet = None
+        self.master_salt = None
+
+    def is_available(self):
+        return CRYPTO_AVAILABLE
+
+    def derive_key_from_pass(self, password: str, salt: bytes) -> bytes:
+        """Derive a 32-byte key and return base64 urlsafe (for Fernet)."""
+        if not CRYPTO_AVAILABLE:
+            raise RuntimeError("cryptography not available")
+        # PBKDF2HMAC
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=200_000,
+        )
+        key = kdf.derive(password.encode("utf-8"))
+        return base64.urlsafe_b64encode(key)
+
+    def setup_master_key(self, passphrase: str):
+        """Create a new master key and store encrypted by passphrase-derived key."""
+        if not CRYPTO_AVAILABLE:
+            raise RuntimeError("cryptography not available")
+        salt = secrets.token_bytes(16)
+        master_key = Fernet.generate_key()  # bytes
+        protector = self.derive_key_from_pass(passphrase, salt)
+        protector_fernet = Fernet(protector)
+        token = protector_fernet.encrypt(master_key)
+        # store salt + token in file
+        with open(MASTER_KEY_FILE, "wb") as f:
+            f.write(salt + token)
+        # set fernet for use
+        self.master_salt = salt
+        self.fernet = Fernet(master_key)
+        self.enabled = True
+
+    def load_master_key(self, passphrase: str) -> bool:
+        """Load and decrypt master key using passphrase. Returns True if success."""
+        if not CRYPTO_AVAILABLE:
+            return False
+        if not os.path.exists(MASTER_KEY_FILE):
+            return False
+        with open(MASTER_KEY_FILE, "rb") as f:
+            data = f.read()
+        salt = data[:16]
+        token = data[16:]
+        try:
+            protector = self.derive_key_from_pass(passphrase, salt)
+            protector_fernet = Fernet(protector)
+            master_key = protector_fernet.decrypt(token)
+            self.fernet = Fernet(master_key)
+            self.master_salt = salt
+            self.enabled = True
+            return True
+        except Exception:
+            return False
+
+    def encrypt(self, plaintext: bytes) -> bytes:
+        if not self.enabled or not self.fernet:
+            raise RuntimeError("Encryption not enabled")
+        return self.fernet.encrypt(plaintext)
+
+    def decrypt(self, token: bytes) -> bytes:
+        if not self.enabled or not self.fernet:
+            raise RuntimeError("Encryption not enabled")
+        return self.fernet.decrypt(token)
+
+
+enc_mgr = EncryptionManager()
+
+# ---------------------------
+# Application GUI
+# ---------------------------
+
+class ChatApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Local Chat App (Tkinter)")
+        self.geometry("900x640")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        ensure_dirs()
+        self.conn = get_db_conn()
+        init_db(self.conn)
+
+        # State
+        self.user = None  # dict: id, username
+        self.current_room_id = 1
+        self.last_message_seen = {}  # room_id -> last message id
+        self.poll_job = None
+        self.image_cache = {}  # path -> PhotoImage
+        self.pending_attachment = None  # path
+        self.notifications_enabled = True
+
+        # Build UI frames
+        self.login_frame = LoginFrame(self, on_login=self.on_login)
+        self.login_frame.pack(fill="both", expand=True)
+
+        # Main frame built after login
+        self.main_frame = None
+
+    def on_login(self, user):
+        self.user = user
+        self.login_frame.pack_forget()
+        self.build_main_frame()
+        self.refresh_rooms()
+        self.switch_room(self.current_room_id)
+        self.schedule_poll()
+
+    def build_main_frame(self):
+        self.main_frame = ttk.Frame(self)
+        self.main_frame.pack(fill="both", expand=True)
+
+        # Left: rooms & controls
+        left = ttk.Frame(self.main_frame, width=200)
+        left.pack(side="left", fill="y")
+
+        # Room list
+        ttk.Label(left, text="Chat Rooms").pack(padx=8, pady=(8, 0))
+        self.rooms_listbox = tk.Listbox(left, height=12)
+        self.rooms_listbox.pack(fill="x", padx=8)
+        self.rooms_listbox.bind("<<ListboxSelect>>", self.on_room_select)
+
+        room_controls = ttk.Frame(left)
+        room_controls.pack(fill="x", padx=8, pady=4)
+        self.new_room_entry = ttk.Entry(room_controls)
+        self.new_room_entry.pack(side="left", fill="x", expand=True)
+        self.new_room_entry.bind("<Return>", lambda e: self.create_room())
+        ttk.Button(room_controls, text="Create", command=self.create_room).pack(side="left", padx=4)
+
+        # Encryption controls
+        enc_frame = ttk.LabelFrame(left, text="Encryption (at rest)")
+        enc_frame.pack(fill="x", padx=8, pady=8)
+        self.enc_status_var = tk.StringVar(value=self.enc_status_text())
+        ttk.Label(enc_frame, textvariable=self.enc_status_var, wraplength=160).pack(padx=6, pady=4)
+        enc_btns = ttk.Frame(enc_frame)
+        enc_btns.pack(fill="x", padx=4, pady=4)
+        ttk.Button(enc_btns, text="Enable (new)", command=self.enable_encryption).pack(side="left", padx=2)
+        ttk.Button(enc_btns, text="Unlock", command=self.unlock_encryption).pack(side="left", padx=2)
+
+        # Notification toggle
+        notif_frame = ttk.LabelFrame(left, text="Notifications")
+        notif_frame.pack(fill="x", padx=8, pady=8)
+        self.notif_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(notif_frame, text="Enable in-app notifications", variable=self.notif_var).pack(padx=6, pady=6)
+
+        # Right: chat area
+        right = ttk.Frame(self.main_frame)
+        right.pack(side="left", fill="both", expand=True)
+
+        header = ttk.Frame(right)
+        header.pack(fill="x")
+        self.room_label = ttk.Label(header, text="Room: general", font=("TkDefaultFont", 14, "bold"))
+        self.room_label.pack(side="left", padx=8, pady=6)
+        ttk.Label(header, text=f"Logged in as {self.user['username']}").pack(side="right", padx=8)
+
+        # Message display area
+        self.msg_display = ScrolledText(right, state="disabled", wrap="word", height=20)
+        self.msg_display.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # Compose area
+        compose = ttk.Frame(right)
+        compose.pack(fill="x", padx=8, pady=8)
+        self.msg_entry = ttk.Entry(compose)
+        self.msg_entry.pack(side="left", fill="x", expand=True)
+        self.msg_entry.bind("<Return>", lambda e: self.send_message())
+        ttk.Button(compose, text="Send", command=self.send_message).pack(side="left", padx=4)
+
+        # Attachment and emojis
+        bottom = ttk.Frame(right)
+        bottom.pack(fill="x", padx=8)
+        ttk.Button(bottom, text="Attach", command=self.attach_file).pack(side="left")
+        self.attach_label = ttk.Label(bottom, text="No attachment")
+        self.attach_label.pack(side="left", padx=8)
+        ttk.Button(bottom, text="Emoji", command=self.open_emoji_picker).pack(side="left", padx=8)
+
+        ttk.Button(bottom, text="Refresh", command=self.manual_refresh).pack(side="right")
+
+        # Menu: logout
+        menubar = tk.Menu(self)
+        acc_menu = tk.Menu(menubar, tearoff=0)
+        acc_menu.add_command(label="Logout", command=self.logout)
+        acc_menu.add_command(label="Open storage folder", command=lambda: os.startfile(STORAGE_DIR) if platform.system() == "Windows" else webbrowser.open(STORAGE_DIR))
+        menubar.add_cascade(label="Account", menu=acc_menu)
+        self.config(menu=menubar)
+
+    def enc_status_text(self):
+        if not CRYPTO_AVAILABLE:
+            return "cryptography not installed\n(install 'cryptography' to enable)"
+        return "Encryption available" if os.path.exists(MASTER_KEY_FILE) else "No master key defined"
+
+    def enable_encryption(self):
+        if not CRYPTO_AVAILABLE:
+            messagebox.showwarning("Unavailable", "cryptography not installed. Run: pip install cryptography")
+            return
+        # ask for passphrase twice
+        d = SimplePrompt(self, title="Set encryption passphrase", prompt="Enter a passphrase for message encryption (store safely):")
+        self.wait_window(d)
+        if not d.value:
+            return
+        pass1 = d.value
+        d2 = SimplePrompt(self, title="Confirm passphrase", prompt="Repeat passphrase:")
+        self.wait_window(d2)
+        if not d2.value or d2.value != pass1:
+            messagebox.showerror("Mismatch", "Passphrases did not match.")
+            return
+        try:
+            enc_mgr.setup_master_key(pass1)
+            self.enc_status_var.set(self.enc_status_text())
+            messagebox.showinfo("Encryption enabled", "Messages will be encrypted at rest using your passphrase.")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not enable encryption: {e}")
+
+    def unlock_encryption(self):
+        if not CRYPTO_AVAILABLE:
+            messagebox.showwarning("Unavailable", "cryptography not installed.")
+            return
+        d = SimplePrompt(self, title="Unlock encryption", prompt="Enter encryption passphrase:")
+        self.wait_window(d)
+        if not d.value:
+            return
+        ok = enc_mgr.load_master_key(d.value)
+        if ok:
+            self.enc_status_var.set(self.enc_status_text())
+            messagebox.showinfo("Unlocked", "Encryption unlocked.")
+        else:
+            messagebox.showerror("Failed", "Could not unlock with that passphrase.")
+
+    def create_room(self):
+        name = self.new_room_entry.get().strip()
+        if not name:
+            return
+        try:
+            c = self.conn.cursor()
+            c.execute("INSERT INTO rooms (name) VALUES (?)", (name,))
+            self.conn.commit()
+            self.new_room_entry.delete(0, "end")
+            self.refresh_rooms()
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Exists", "A room with that name already exists.")
+
+    def refresh_rooms(self):
+        c = self.conn.cursor()
+        c.execute("SELECT id, name FROM rooms ORDER BY name")
+        rows = c.fetchall()
+        self.rooms_listbox.delete(0, "end")
+        self.room_map = {}
+        for r in rows:
+            self.room_map[r["name"]] = r["id"]
+            self.rooms_listbox.insert("end", r["name"])
+            # select current room
+            if r["id"] == self.current_room_id:
+                idx = self.rooms_listbox.size() - 1
+                self.rooms_listbox.selection_set(idx)
+
+    def on_room_select(self, event=None):
+        sel = self.rooms_listbox.curselection()
+        if not sel:
+            return
+        name = self.rooms_listbox.get(sel[0])
+        room_id = self.room_map.get(name)
+        if room_id:
+            self.switch_room(room_id)
+
+    def switch_room(self, room_id):
+        self.current_room_id = room_id
+        # update label
+        c = self.conn.cursor()
+        c.execute("SELECT name FROM rooms WHERE id = ?", (room_id,))
+        r = c.fetchone()
+        room_name = r["name"] if r else f"room {room_id}"
+        self.room_label.config(text=f"Room: {room_name}")
+        # load messages
+        self.load_messages(room_id)
+
+    def load_messages(self, room_id):
+        c = self.conn.cursor()
+        c.execute("SELECT m.id, m.timestamp, m.content, m.attachment, u.username, m.user_id FROM messages m JOIN users u ON m.user_id = u.id WHERE m.room_id = ? ORDER BY m.id ASC", (room_id,))
+        rows = c.fetchall()
+        self.msg_display.config(state="normal")
+        self.msg_display.delete("1.0", "end")
+        last_id = 0
+        for row in rows:
+            last_id = max(last_id, row["id"])
+            ts = row["timestamp"]
+            user = row["username"]
+            uid = row["user_id"]
+            content_blob = row["content"]
+            attachment = row["attachment"]
+            # decrypt if needed
+            display_text = ""
+            if content_blob is not None:
+                if enc_mgr.enabled:
+                    try:
+                        try:
+                            plaintext = enc_mgr.decrypt(content_blob)
+                        except Exception:
+                            # If token is bytes from db (sqlite returns as bytes), still okay
+                            plaintext = enc_mgr.decrypt(content_blob)
+                        display_text += plaintext.decode("utf-8")
+                    except Exception:
+                        display_text += "[encrypted message — cannot decrypt]\n"
+                else:
+                    # content stored as bytes or text
+                    try:
+                        display_text += content_blob.decode("utf-8") if isinstance(content_blob, (bytes, bytearray)) else str(content_blob)
+                    except Exception:
+                        display_text += str(content_blob)
+            if attachment:
+                display_text += f"\n[attachment: {os.path.basename(attachment)}]"
+            # add message
+            prefix = f"[{ts}] {user}: "
+            self.msg_display.insert("end", prefix + display_text + "\n\n")
+            # if image attachment and pillow available, embed
+            if attachment and PIL_AVAILABLE:
+                try:
+                    path = attachment
+                    if os.path.exists(path):
+                        img = Image.open(path)
+                        img.thumbnail((300, 200))
+                        photo = ImageTk.PhotoImage(img)
+                        # keep reference
+                        self.image_cache[path] = photo
+                        self.msg_display.image_create("end", image=photo)
+                        self.msg_display.insert("end", "\n\n")
+                except Exception:
+                    pass
+        self.msg_display.config(state="disabled")
+        self.msg_display.see("end")
+        self.last_message_seen[room_id] = last_id
+
+    def send_message(self):
+        text = self.msg_entry.get().strip()
+        attach = self.pending_attachment
+        if not text and not attach:
+            return
+        ts = datetime.datetime.utcnow().isoformat(sep=" ", timespec="seconds")
+        # prepare content: encrypt if enabled
+        content_blob = None
+        if text:
+            if enc_mgr.enabled:
+                try:
+                    content_blob = enc_mgr.encrypt(text.encode("utf-8"))
+                except Exception as e:
+                    messagebox.showerror("Encryption error", f"Could not encrypt message: {e}")
+                    return
+            else:
+                content_blob = text
+        # copy attachment into storage
+        attach_path = None
+        if attach:
+            name = os.path.basename(attach)
+            dst = os.path.join(STORAGE_DIR, f"{int(time.time())}_{secrets.token_hex(6)}_{name}")
+            try:
+                shutil.copy2(attach, dst)
+                attach_path = dst
+            except Exception as e:
+                messagebox.showerror("Attachment error", f"Could not copy attachment: {e}")
+                attach_path = None
+        c = self.conn.cursor()
+        c.execute("INSERT INTO messages (room_id, user_id, timestamp, content, attachment) VALUES (?, ?, ?, ?, ?)",
+                  (self.current_room_id, self.user["id"], ts, content_blob, attach_path))
+        self.conn.commit()
+        self.msg_entry.delete(0, "end")
+        self.pending_attachment = None
+        self.attach_label.config(text="No attachment")
+        self.load_messages(self.current_room_id)
+
+    def attach_file(self):
+        path = filedialog.askopenfilename(title="Select attachment (image or video)", filetypes=[("All files", "*.*")])
+        if not path:
+            return
+        self.pending_attachment = path
+        self.attach_label.config(text=os.path.basename(path))
+
+    def open_emoji_picker(self):
+        EmojiPicker(self, on_pick=self.insert_emoji)
+
+    def insert_emoji(self, emoji):
+        cur = self.msg_entry.index("insert")
+        self.msg_entry.insert(cur, emoji)
+
+    def manual_refresh(self):
+        self.load_messages(self.current_room_id)
+
+    def schedule_poll(self):
+        # poll for new messages
+        self.poll_update()
+        # schedule next poll
+        self.poll_job = self.after(POLL_INTERVAL, self.schedule_poll)
+
+    def poll_update(self):
+        # check for messages newer than last seen across rooms; if found notify
+        c = self.conn.cursor()
+        c.execute("SELECT id, room_id, user_id FROM messages WHERE id > ?", (max(self.last_message_seen.values()) if self.last_message_seen else 0,))
+        rows = c.fetchall()
+        new_by_room = {}
+        for r in rows:
+            rid = r["room_id"]
+            new_by_room.setdefault(rid, []).append(r)
+        # if new messages in current room, reload
+        if self.current_room_id in new_by_room:
+            # check if there are messages not by current user
+            notify_flag = any(r["user_id"] != self.user["id"] for r in new_by_room[self.current_room_id])
+            self.load_messages(self.current_room_id)
+            if notify_flag and self.notif_var.get():
+                self.show_notification("New messages in current room")
+        else:
+            # if new messages in other rooms, show badge in rooms list
+            if new_by_room:
+                # simple: flash window / show pop-up
+                other_rooms = [rid for rid in new_by_room.keys() if rid != self.current_room_id]
+                if other_rooms and self.notif_var.get():
+                    self.show_notification(f"New message in {len(other_rooms)} room(s)")
+        # update last seen trackers
+        for rid, msgs in new_by_room.items():
+            last_id = max(r["id"] for r in msgs)
+            prev = self.last_message_seen.get(rid, 0)
+            if last_id > prev:
+                self.last_message_seen[rid] = last_id
+
+    def show_notification(self, text):
+        # basic in-app notification: messagebox + flash + bell
+        try:
+            if self.notifications_enabled:
+                messagebox.showinfo("Notification", text)
+            # flash window (platform dependent)
+            try:
+                if platform.system() == "Windows":
+                    import ctypes
+                    ctypes.windll.user32.FlashWindow(ctypes.windll.kernel32.GetConsoleWindow(), True)
+            except Exception:
+                pass
+            try:
+                self.bell()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def logout(self):
+        if self.poll_job:
+            self.after_cancel(self.poll_job)
+            self.poll_job = None
+        self.main_frame.destroy()
+        self.main_frame = None
+        self.user = None
+        self.login_frame = LoginFrame(self, on_login=self.on_login)
+        self.login_frame.pack(fill="both", expand=True)
+
+    def on_close(self):
+        if self.poll_job:
+            self.after_cancel(self.poll_job)
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.destroy()
+
+
+# ---------------------------
+# Login / Signup Frame
+# ---------------------------
+
+class LoginFrame(ttk.Frame):
+    def __init__(self, parent, on_login):
+        super().__init__(parent)
+        self.parent = parent
+        self.on_login = on_login
+        self.conn = parent.conn
+
+        box = ttk.Frame(self)
+        box.place(relx=0.5, rely=0.4, anchor="center")
+
+        ttk.Label(box, text="Local Chat App", font=("TkDefaultFont", 18, "bold")).pack(pady=(0,12))
+        ttk.Label(box, text="Username").pack(anchor="w")
+        self.user_entry = ttk.Entry(box)
+        self.user_entry.pack(fill="x", pady=2)
+        ttk.Label(box, text="Password").pack(anchor="w")
+        self.pass_entry = ttk.Entry(box, show="*")
+        self.pass_entry.pack(fill="x", pady=2)
+        btns = ttk.Frame(box)
+        btns.pack(fill="x", pady=8)
+        ttk.Button(btns, text="Login", command=self.login).pack(side="left", expand=True, fill="x")
+        ttk.Button(btns, text="Sign up", command=self.signup).pack(side="left", expand=True, fill="x", padx=6)
+        ttk.Separator(box, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(box, text="Tip: run multiple instances of this script to chat across windows (shared DB).").pack()
+
+    def login(self):
+        username = self.user_entry.get().strip()
+        password = self.pass_entry.get().strip()
+        if not username or not password:
+            messagebox.showwarning("Missing", "Enter username and password.")
+            return
+        c = self.conn.cursor()
+        c.execute("SELECT id, pass_hash, salt FROM users WHERE username = ?", (username,))
+        r = c.fetchone()
+        if not r:
+            messagebox.showerror("No user", "User not found.")
+            return
+        salt = r["salt"]
+        try:
+            saltb = binascii.unhexlify(salt)
+        except Exception:
+            # backwards compatibility (if stored raw)
+            saltb = salt.encode() if isinstance(salt, str) else salt
+        if verify_password(password, saltb, r["pass_hash"]):
+            user = {"id": r["id"], "username": username}
+            self.on_login(user)
+        else:
+            messagebox.showerror("Invalid", "Incorrect password.")
+
+    def signup(self):
+        username = self.user_entry.get().strip()
+        password = self.pass_entry.get().strip()
+        if not username or not password:
+            messagebox.showwarning("Missing", "Enter username and password.")
+            return
+        salt, h = hash_password(password)
+        try:
+            c = self.conn.cursor()
+            c.execute("INSERT INTO users (username, pass_hash, salt) VALUES (?, ?, ?)",
+                      (username, h, binascii.hexlify(salt).decode()))
+            self.conn.commit()
+            messagebox.showinfo("Created", "User account created — you can now login.")
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Exists", "Username already exists.")
+
+
+# ---------------------------
+# Emoji picker dialog
+# ---------------------------
+
+EMOJI_LIST = [
+    "😀","😃","😄","😁","😆","😅","😂","🤣","😊","😇",
+    "🙂","😉","😍","😘","😜","😎","🤩","🤔","🤨","😴",
+    "😷","🤒","🤕","🤢","🤮","🤧","🤠","😈","👻","💀",
+    "👍","👎","👏","🙌","🙏","💪","🤝","👌","✌️","🤟",
+    "❤️","💔","💕","💞","🔥","✨","🎉","🎶","🎁","🎂",
+]
+
+class EmojiPicker(tk.Toplevel):
+    def __init__(self, parent, on_pick):
+        super().__init__(parent)
+        self.title("Emoji Picker")
+        self.on_pick = on_pick
+        self.resizable(False, False)
+        frm = ttk.Frame(self)
+        frm.pack(padx=8, pady=8)
+        rows = 6
+        cols = 10
+        i = 0
+        for r in range(rows):
+            for c in range(cols):
+                if i >= len(EMOJI_LIST):
+                    break
+                emoji = EMOJI_LIST[i]
+                b = ttk.Button(frm, text=emoji, width=3, command=lambda e=emoji: self.pick(e))
+                b.grid(row=r, column=c, padx=2, pady=2)
+                i += 1
+
+    def pick(self, emoji):
+        self.on_pick(emoji)
+        self.destroy()
+
+# ---------------------------
+# Simple prompt dialog
+# ---------------------------
+
+class SimplePrompt(tk.Toplevel):
+    def __init__(self, parent, title="Input", prompt="Value:"):
+        super().__init__(parent)
+        self.title(title)
+        self.value = None
+        ttk.Label(self, text=prompt).pack(padx=8, pady=(8, 0))
+        self.e = ttk.Entry(self, show="*" if "pass" in title.lower() else None)
+        self.e.pack(padx=8, pady=6)
+        btn = ttk.Frame(self)
+        btn.pack(pady=8)
+        ttk.Button(btn, text="OK", command=self.on_ok).pack(side="left", padx=4)
+        ttk.Button(btn, text="Cancel", command=self.destroy).pack(side="left")
+        self.e.bind("<Return>", lambda e: self.on_ok())
+
+    def on_ok(self):
+        self.value = self.e.get()
+        self.destroy()
+
+# ---------------------------
+# Main entry
+# ---------------------------
+
+def main():
+    print("Local Chat App starting...")
+    if not CRYPTO_AVAI_

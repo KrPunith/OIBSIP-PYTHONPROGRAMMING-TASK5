@@ -1,0 +1,159 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+import sqlite3, os, datetime
+
+DB_FILE = "chat.db"
+
+# ---------- Database Setup ----------
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS users(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 username TEXT UNIQUE, password TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rooms(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT UNIQUE)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS messages(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 room_id INTEGER, user_id INTEGER,
+                 text TEXT, timestamp TEXT)""")
+    c.execute("INSERT OR IGNORE INTO rooms(name) VALUES ('general')")
+    conn.commit()
+    return conn
+
+# ---------- Login Window ----------
+class LoginWindow(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Chat Login")
+        self.geometry("300x200")
+        self.conn = init_db()
+        ttk.Label(self, text="Username:").pack(pady=5)
+        self.user_entry = ttk.Entry(self)
+        self.user_entry.pack()
+        ttk.Label(self, text="Password:").pack(pady=5)
+        self.pass_entry = ttk.Entry(self, show="*")
+        self.pass_entry.pack()
+        ttk.Button(self, text="Login", command=self.login).pack(pady=5)
+        ttk.Button(self, text="Sign Up", command=self.signup).pack()
+
+    def login(self):
+        u, p = self.user_entry.get(), self.pass_entry.get()
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM users WHERE username=? AND password=?", (u, p))
+        user = c.fetchone()
+        if user:
+            self.destroy()
+            ChatWindow(self.conn, user)
+        else:
+            messagebox.showerror("Error", "Invalid credentials")
+
+    def signup(self):
+        u, p = self.user_entry.get(), self.pass_entry.get()
+        c = self.conn.cursor()
+        try:
+            c.execute("INSERT INTO users(username, password) VALUES (?,?)", (u, p))
+            self.conn.commit()
+            messagebox.showinfo("Success", "Account created!")
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Error", "Username already exists")
+
+# ---------- Chat Window ----------
+class ChatWindow(tk.Tk):
+    def __init__(self, conn, user):
+        super().__init__()
+        self.conn, self.user = conn, user
+        self.title(f"Chat - {user[1]}")
+        self.geometry("600x500")
+        self.current_room = 1
+
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y", padx=5, pady=5)
+        ttk.Label(left, text="Rooms").pack()
+        self.room_list = tk.Listbox(left)
+        self.room_list.pack(fill="y")
+        self.room_list.bind("<<ListboxSelect>>", self.change_room)
+        ttk.Button(left, text="New Room", command=self.new_room).pack(pady=5)
+
+        self.text_area = scrolledtext.ScrolledText(self, state="disabled", wrap="word")
+        self.text_area.pack(fill="both", expand=True, padx=5, pady=5)
+
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", padx=5, pady=5)
+        self.msg_entry = ttk.Entry(bottom)
+        self.msg_entry.pack(side="left", fill="x", expand=True)
+        self.msg_entry.bind("<Return>", lambda e: self.send_message())
+        ttk.Button(bottom, text="Send", command=self.send_message).pack(side="left")
+        ttk.Button(bottom, text="😀", command=self.add_emoji).pack(side="left")
+
+        self.load_rooms()
+        self.load_messages()
+        self.after(2000, self.refresh_messages)
+
+    def load_rooms(self):
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM rooms")
+        self.rooms = c.fetchall()
+        self.room_list.delete(0, "end")
+        for r in self.rooms:
+            self.room_list.insert("end", r[1])
+        self.room_list.selection_set(0)
+
+    def new_room(self):
+        name = tk.simpledialog.askstring("New Room", "Enter room name:")
+        if not name:
+            return
+        c = self.conn.cursor()
+        try:
+            c.execute("INSERT INTO rooms(name) VALUES (?)", (name,))
+            self.conn.commit()
+            self.load_rooms()
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Error", "Room already exists")
+
+    def change_room(self, event=None):
+        sel = self.room_list.curselection()
+        if not sel:
+            return
+        self.current_room = self.rooms[sel[0]][0]
+        self.load_messages()
+
+    def load_messages(self):
+        c = self.conn.cursor()
+        c.execute("""SELECT users.username, messages.text, messages.timestamp
+                     FROM messages JOIN users ON users.id=messages.user_id
+                     WHERE room_id=? ORDER BY messages.id""", (self.current_room,))
+        msgs = c.fetchall()
+        self.text_area.config(state="normal")
+        self.text_area.delete("1.0", "end")
+        for m in msgs:
+            self.text_area.insert("end", f"[{m[2]}] {m[0]}: {m[1]}\n")
+        self.text_area.config(state="disabled")
+        self.text_area.see("end")
+
+    def send_message(self):
+        msg = self.msg_entry.get().strip()
+        if not msg:
+            return
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        c = self.conn.cursor()
+        c.execute("INSERT INTO messages(room_id, user_id, text, timestamp) VALUES (?,?,?,?)",
+                  (self.current_room, self.user[0], msg, ts))
+        self.conn.commit()
+        self.msg_entry.delete(0, "end")
+        self.load_messages()
+        self.bell()  # notification sound
+
+    def refresh_messages(self):
+        self.load_messages()
+        self.after(2000, self.refresh_messages)
+
+    def add_emoji(self):
+        emoji = "😀😂😍👍❤️"
+        choice = tk.simpledialog.askstring("Emoji", f"Pick one: {emoji}")
+        if choice and choice in emoji:
+            self.msg_entry.insert("end", choice)
+
+if __name__ == "__main__":
+    LoginWindow().mainloop()
